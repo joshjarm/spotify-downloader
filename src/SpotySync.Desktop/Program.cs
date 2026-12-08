@@ -44,6 +44,13 @@ public sealed class App : Application
 
     public override void OnFrameworkInitializationCompleted()
     {
+        // A UI glitch (e.g. a layout error) is written to the log instead of closing the app mid-download.
+        Avalonia.Threading.Dispatcher.UIThread.UnhandledException += (_, e) =>
+        {
+            try { File.AppendAllText(Path.Combine(AppContext.BaseDirectory, "Logs", "SpotySync-" + DateTime.Now.ToString("yyyyMMdd") + ".log"),
+                DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  ERROR (window, kept running): " + e.Exception + Environment.NewLine); } catch { }
+            e.Handled = true;
+        };
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop) desktop.MainWindow = new MainWindow();
         base.OnFrameworkInitializationCompleted();
     }

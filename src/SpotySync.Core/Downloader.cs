@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace SpotySync;
 
@@ -363,10 +364,18 @@ public sealed class Downloader
             // (its shared Spotify key is so rate-limited that every lookup took ~13 s).
             (songFile, directUrls) = await WriteSongFileAsync(urls, songData, cancellationToken);
         }
+        string? stagingFolder = null;
+        var localFiles = false;
         if (premiumBrowser is not null)
         {
             await CheckPremiumAudioAsync(toolDirectory, premiumBrowser, cancellationToken);
             await WarmUpPoTokenHelperAsync(toolDirectory, cancellationToken); // keep it warm for this batch
+            var prefetch = await PrefetchSignedInAsync(start, toolDirectory, songFile, directUrls, premiumBrowser, musicFolder, overwriteMode, cancellationToken);
+            if (prefetch is not null)
+            {
+                if (songFile is not null) try { File.Delete(songFile); } catch { }
+                (songFile, directUrls, stagingFolder, localFiles) = (prefetch.SongFile, prefetch.Others, prefetch.Staging, prefetch.Fetched > 0);
+            }
         }
 
         var output = new List<string>();
@@ -394,22 +403,18 @@ public sealed class Downloader
                     start.ArgumentList.Add("--threads");
                     start.ArgumentList.Add(pace.Threads.ToString());
                     var ytDlpArgs = new List<string>();
-                    if (premiumBrowser is not null)
+                    // spotDL's built-in yt-dlp is never given the browser session: it can't be updated and fails
+                    // signed in once YouTube changes its player. Signed-in songs were fetched by the bundled
+                    // yt-dlp (PrefetchSignedInAsync); spotDL converts and tags those local files.
+                    if (localFiles)
                     {
-                        // Signed in (YouTube Premium): spotDL's built-in yt-dlp then sees the ~256 kbps
-                        // streams (needs the bgutil PO-token plugin).
-                        log($"Using the signed-in {BrowserName(premiumBrowser)} YouTube session for higher-quality audio ({pace.Label}" +
-                            (pace.PauseMax > 0 ? ")." : ", no pauses)."));
-                        ytDlpArgs.Add("--cookies-from-browser " + premiumBrowser);
-                        ytDlpArgs.AddRange(PoTokenHelperArgs(toolDirectory).Select(argument => argument.StartsWith("--") ? argument : "\"" + argument + "\""));
+                        log($"Converting and tagging the songs fetched with your {BrowserName(premiumBrowser)} YouTube session ({pace.Label}).");
+                        ytDlpArgs.Add("--enable-file-urls");
                     }
                     else log($"Downloading {pace.Label}.");
                     if (pace.PauseMax > 0) ytDlpArgs.Add($"--sleep-interval {pace.PauseMin} --max-sleep-interval {pace.PauseMax}");
-                    if (ytDlpArgs.Count > 0)
-                    {
-                        start.ArgumentList.Add("--yt-dlp-args");
-                        start.ArgumentList.Add(string.Join(' ', ytDlpArgs));
-                    }
+                    // "=" form: spotDL's argument parser rejects a separate value that starts with "--" and has no space.
+                    if (ytDlpArgs.Count > 0) start.ArgumentList.Add("--yt-dlp-args=" + string.Join(' ', ytDlpArgs));
                     start.ArgumentList.Add("--print-errors");
                 }
 
@@ -500,6 +505,7 @@ public sealed class Downloader
         finally
         {
             if (songFile is not null) try { File.Delete(songFile); } catch { }
+            if (stagingFolder is not null) TryDeleteDirectory(stagingFolder);
         }
         var after = Snapshot(musicFolder);
         var changed = after.Where(x => !before.TryGetValue(x.Key, out var old) || old != x.Value).Select(x => x.Key).ToList();
@@ -591,6 +597,165 @@ public sealed class Downloader
         }
         log($"YouTube rate limit lifted after {(DateTime.Now - started).TotalMinutes:0} min; continuing at {Pace.Label}.");
     }
+
+    private sealed record SignedInPrefetch(string SongFile, IReadOnlyList<string> Others, string Staging, int Fetched);
+
+    private static readonly System.Text.RegularExpressions.Regex YouTubeVideoId = new(
+        @"(?:[?&]v=|youtu\.be/)([\w-]{11})", System.Text.RegularExpressions.RegexOptions.Compiled);
+    private static readonly System.Text.RegularExpressions.Regex StagedVideoId = new(
+        @"-yt-([\w-]{11})\.\w+$", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    /// <summary>
+    /// spotDL's built-in yt-dlp can't be updated and falls behind YouTube (Dec 2026: every signed-in song failed with
+    /// "YT-DLP download error" while the bundled yt-dlp, which updates itself, worked). So for a signed-in session
+    /// spotDL only finds the YouTube matches (save --preload), the bundled yt-dlp downloads them with the browser
+    /// session, and spotDL then converts and tags the local files as usual. Songs that couldn't be fetched keep their
+    /// YouTube link and spotDL downloads them without the session (~128 kbps). Null when nothing could be prepared.
+    /// </summary>
+    private async Task<SignedInPrefetch?> PrefetchSignedInAsync(ProcessStartInfo spotDl, string toolDirectory, string? songFile,
+        IReadOnlyList<string> urls, string browser, string musicFolder, string overwriteMode, CancellationToken cancellationToken)
+    {
+        var ytDlp = Path.Combine(toolDirectory, Platform.Exe("yt-dlp"));
+        if (!File.Exists(ytDlp) || (songFile is null && urls.Count == 0)) return null;
+        await UpdateYtDlpIfNeededAsync(toolDirectory, cancellationToken);
+
+        Directory.CreateDirectory(SongFileFolder);
+        var matchesFile = Path.Combine(SongFileFolder, "matches-" + Guid.NewGuid().ToString("N") + ".spotdl");
+        var save = new ProcessStartInfo(spotDl.FileName)
+        {
+            WorkingDirectory = spotDl.WorkingDirectory, RedirectStandardOutput = true, RedirectStandardError = true,
+            UseShellExecute = false, CreateNoWindow = true
+        };
+        foreach (var (key, value) in spotDl.Environment) save.Environment[key] = value;
+        save.ArgumentList.Add("save");
+        if (songFile is not null) save.ArgumentList.Add(songFile);
+        foreach (var url in urls) save.ArgumentList.Add(url);
+        foreach (var argument in new[] { "--save-file", matchesFile, "--preload", "--threads", Pace.Threads.ToString() }) save.ArgumentList.Add(argument);
+
+        log($"Signed in with {BrowserName(browser)}: finding the YouTube Music matches with spotDL, then downloading them with yt-dlp.");
+        JsonArray matched;
+        try
+        {
+            await DownloadProcesses.WaitIfPausedAsync(cancellationToken);
+            using (var process = DownloadProcesses.Start(save))
+            {
+                var stdout = PumpAsync(process.StandardOutput, "match", cancellationToken);
+                var stderr = PumpAsync(process.StandardError, "match", cancellationToken);
+                try { await process.WaitForExitAsync(cancellationToken); await Task.WhenAll(stdout, stderr); }
+                catch (OperationCanceledException) { StopProcess(process); throw; }
+            }
+            if (!File.Exists(matchesFile) || JsonNode.Parse(await File.ReadAllTextAsync(matchesFile, cancellationToken)) is not JsonArray found)
+            {
+                log("WARNING: spotDL couldn't list the YouTube matches; songs download without the browser session (~128 kbps).");
+                return null;
+            }
+            // spotDL writes null in place of every song it couldn't match
+            matched = new JsonArray(found.OfType<JsonObject>().Select(song => (JsonNode)song.DeepClone()).ToArray());
+        }
+        catch (JsonException ex)
+        {
+            log("WARNING: spotDL's list of YouTube matches was unreadable; songs download without the browser session (~128 kbps): " + ex.Message);
+            return null;
+        }
+        finally { try { File.Delete(matchesFile); } catch { } }
+
+        // SpotySync's own song details stay as they are; spotDL's list only adds the YouTube links. Songs spotDL couldn't
+        // match are left out of its list but stay in, so the download run still reports them as not found.
+        static string Key(JsonNode? song) => song?["url"]?.GetValue<string>() ?? "";
+        var songs = new JsonArray();
+        var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var links = matched.Where(s => Key(s).Length > 0 && s?["download_url"] is not null)
+            .GroupBy(Key, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First()!["download_url"]!.GetValue<string>(), StringComparer.OrdinalIgnoreCase);
+        if (songFile is not null && JsonNode.Parse(await File.ReadAllTextAsync(songFile, cancellationToken)) is JsonArray original)
+            foreach (var song in original.OfType<JsonObject>())
+            {
+                var copy = song.DeepClone();
+                if (copy["download_url"] is null && links.TryGetValue(Key(copy), out var link)) copy["download_url"] = link;
+                known.Add(Key(copy));
+                songs.Add(copy);
+            }
+        foreach (var song in matched)
+            if (known.Add(Key(song))) songs.Add(song!.DeepClone()); // only songs: the nulls were dropped above
+        if (songs.Count == 0) return null;
+
+        var existing = overwriteMode == "skip"
+            ? Directory.EnumerateFiles(musicFolder).Where(path => AudioExtensions.Contains(Path.GetExtension(path)))
+                .Select(path => TextNormalizer.Normalize(Path.GetFileNameWithoutExtension(path))).ToHashSet()
+            : new HashSet<string>();
+        var jobs = new List<(int Index, string Url, string Name)>();
+        for (var i = 0; i < songs.Count; i++)
+        {
+            var song = songs[i]!;
+            var url = song["download_url"]?.GetValue<string>() ?? "";
+            if (!url.StartsWith("http", StringComparison.OrdinalIgnoreCase)) continue;
+            var artists = song["artists"] is JsonArray list ? string.Join(", ", list.Select(a => a?.GetValue<string>())) : "";
+            var name = $"{artists} - {song["name"]?.GetValue<string>()}";
+            if (existing.Contains(TextNormalizer.Normalize(name))) continue; // spotDL skips it anyway
+            jobs.Add((i, url, name));
+        }
+
+        var staging = Path.Combine(settings.DataDirectory, "DownloadStaging", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(staging);
+        var fetched = new System.Collections.Concurrent.ConcurrentDictionary<int, string>();
+        var limited = 0;
+        if (jobs.Count > 0)
+        {
+            log($"Downloading {jobs.Count} song(s) with yt-dlp and your {BrowserName(browser)} YouTube session ({Pace.Label}).");
+            try
+            {
+                await Parallel.ForEachAsync(jobs, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Pace.Threads), CancellationToken = cancellationToken }, async (job, token) =>
+                {
+                    if (Volatile.Read(ref limited) != 0) return;
+                    await DownloadProcesses.WaitIfPausedAsync(token);
+                    var id = YouTubeVideoId.Match(job.Url) is { Success: true } match ? "-yt-" + match.Groups[1].Value : "";
+                    // readable in the progress display; the video id lets the quality check find the source again
+                    var prefix = SanitizeFileName(job.Name.Length > 80 ? job.Name[..80] : job.Name) + $" ({job.Index + 1}){id}";
+                    var fetch = new ProcessStartInfo(ytDlp)
+                    {
+                        WorkingDirectory = toolDirectory, RedirectStandardOutput = true, RedirectStandardError = true,
+                        UseShellExecute = false, CreateNoWindow = true
+                    };
+                    fetch.Environment["PATH"] = toolDirectory + Path.PathSeparator + (Environment.GetEnvironmentVariable("PATH") ?? string.Empty);
+                    // the raw stream: spotDL converts it to the chosen file type (Opus/M4A are copied unchanged)
+                    var format = NormalizeFormat(settings.DownloadFormat) == "M4A" ? "bestaudio[ext=m4a]/bestaudio/best" : "bestaudio/best";
+                    foreach (var argument in new[] { "--format", format, "--no-playlist", "--no-warnings", "--newline", "--cookies-from-browser", browser })
+                        fetch.ArgumentList.Add(argument);
+                    foreach (var argument in PoTokenHelperArgs(toolDirectory)) fetch.ArgumentList.Add(argument);
+                    if (Pace.PauseMax > 0)
+                        foreach (var argument in new[] { "--sleep-interval", Pace.PauseMin.ToString(), "--max-sleep-interval", Pace.PauseMax.ToString() })
+                            fetch.ArgumentList.Add(argument);
+                    fetch.ArgumentList.Add("--output");
+                    fetch.ArgumentList.Add(Path.Combine(staging, prefix + ".%(ext)s"));
+                    fetch.ArgumentList.Add(job.Url);
+                    using var process = DownloadProcesses.Start(fetch);
+                    var stdout = PumpAsync(process.StandardOutput, "download", token);
+                    var stderr = PumpAsync(process.StandardError, "download", token);
+                    List<string> lines;
+                    try { await process.WaitForExitAsync(token); lines = (await Task.WhenAll(stdout, stderr)).SelectMany(x => x).ToList(); }
+                    catch (OperationCanceledException) { StopProcess(process); throw; }
+                    var file = Directory.EnumerateFiles(staging)
+                        .FirstOrDefault(path => Path.GetFileName(path).StartsWith(prefix + ".", StringComparison.Ordinal) && AudioOrVideoStream(path));
+                    if (process.ExitCode == 0 && file is not null) { fetched[job.Index] = file; return; }
+                    if (lines.FirstOrDefault(line => RateLimited.IsMatch(line)) is { } limit && Interlocked.Exchange(ref limited, 1) == 0)
+                        log($"WARNING: YouTube is limiting your {BrowserName(browser)} session ({limit.Trim()}); the remaining songs download without it.");
+                });
+            }
+            catch (OperationCanceledException) { TryDeleteDirectory(staging); throw; }
+        }
+        foreach (var (index, file) in fetched) songs[index]!["download_url"] = new Uri(file).AbsoluteUri;
+        if (jobs.Count > 0)
+            log($"Downloaded {fetched.Count} of {jobs.Count} song(s) with your {BrowserName(browser)} session" +
+                (fetched.Count < jobs.Count ? $"; the other {jobs.Count - fetched.Count} download without it (~128 kbps)." : "."));
+
+        var queue = Path.Combine(SongFileFolder, "queue-" + Guid.NewGuid().ToString("N") + ".spotdl");
+        await File.WriteAllTextAsync(queue, songs.ToJsonString(), cancellationToken);
+        return new SignedInPrefetch(queue, Array.Empty<string>(), staging, fetched.Count);
+    }
+
+    /// <summary>A finished yt-dlp download (not a .part/.ytdl leftover).</summary>
+    private static bool AudioOrVideoStream(string path) =>
+        Path.GetExtension(path).ToLowerInvariant() is not (".part" or ".ytdl" or ".tmp" or ".json" or ".jpg" or ".webp" or ".png");
 
     private static readonly System.Text.RegularExpressions.Regex SpotifyTrackLink = new(
         @"(?:open\.spotify\.com/(?:intl-[A-Za-z-]+/)?track/|spotify:track:)([A-Za-z0-9]{22})", System.Text.RegularExpressions.RegexOptions.Compiled);
@@ -1542,14 +1707,18 @@ public sealed class Downloader
             (missed > 0 ? " Library › Upgrade quality will re-download them." : ""));
     }
 
-    /// <summary>The YouTube URL spotDL stores in the comment tag.</summary>
+    /// <summary>
+    /// The YouTube URL spotDL stores in the comment tag. Songs fetched signed in (PrefetchSignedInAsync) have the
+    /// temporary file's address there instead; its name ends with the video id.
+    /// </summary>
     private static async Task<string> SourceUrlAsync(string ffprobe, string file, CancellationToken cancellationToken)
     {
         var start = new ProcessStartInfo(ffprobe)
         {
             RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true
         };
-        foreach (var argument in new[] { "-v", "error", "-show_entries", "format_tags", "-of", "default=nw=1:nk=1", file }) start.ArgumentList.Add(argument);
+        // Ogg/Opus keeps its tags on the audio stream, MP3/M4A on the file
+        foreach (var argument in new[] { "-v", "error", "-show_entries", "format_tags:stream_tags", "-of", "default=nw=1:nk=1", file }) start.ArgumentList.Add(argument);
         try
         {
             using var process = Process.Start(start);
@@ -1557,9 +1726,13 @@ public sealed class Downloader
             var stdout = process.StandardOutput.ReadToEndAsync(cancellationToken);
             _ = process.StandardError.ReadToEndAsync(cancellationToken);
             await process.WaitForExitAsync(cancellationToken);
-            return (await stdout).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .FirstOrDefault(value => value.StartsWith("https://music.youtube.com/", StringComparison.OrdinalIgnoreCase) ||
-                                         value.StartsWith("https://www.youtube.com/", StringComparison.OrdinalIgnoreCase)) ?? "";
+            var values = (await stdout).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            return values.FirstOrDefault(value => value.StartsWith("https://music.youtube.com/", StringComparison.OrdinalIgnoreCase) ||
+                                                  value.StartsWith("https://www.youtube.com/", StringComparison.OrdinalIgnoreCase))
+                ?? values.Where(value => value.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+                    .Select(value => StagedVideoId.Match(value)).Where(match => match.Success)
+                    .Select(match => "https://music.youtube.com/watch?v=" + match.Groups[1].Value).FirstOrDefault()
+                ?? "";
         }
         catch (Exception ex) when (ex is not OperationCanceledException) { return ""; }
     }
