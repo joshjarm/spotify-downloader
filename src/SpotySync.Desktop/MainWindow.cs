@@ -302,6 +302,15 @@ public sealed partial class MainWindow : Window
     private readonly ObservableCollection<LogLine> logLines = new();
     private readonly DispatcherTimer logTimer;
     private const int MaxLogLines = 5000;
+    private const int LogTrimBatch = 1000;
+
+    private static void TrimFront(ObservableCollection<LogLine> lines, int keep)
+    {
+        if (lines.Count <= keep) return;
+        var kept = lines.Skip(lines.Count - keep).ToList();
+        lines.Clear();
+        foreach (var line in kept) lines.Add(line);
+    }
 
     /// <summary>Called by the engine from any thread.</summary>
     private void AppendLog(string message) => pendingLog.Enqueue((DateTime.Now, message));
@@ -322,8 +331,16 @@ public sealed partial class MainWindow : Window
         }
         if (cancellation is not null && downloadedThisRun > 0 && statusText.Text?.StartsWith("Downloaded ") != false)
             statusText.Text = $"Downloaded {downloadedThisRun} song(s) so far…";
-        while (logLines.Count > MaxLogLines) logLines.RemoveAt(0);
-        while (visibleLog.Count > MaxLogLines) visibleLog.RemoveAt(0);
+        // Trimmed in batches, with the list detached: removing lines from the top of the virtualized list one by one
+        // (once per flush after 5,000 lines) made Avalonia throw "Invalid Arrange rectangle" mid-download and quit.
+        if (logLines.Count > MaxLogLines + LogTrimBatch)
+        {
+            var source = logList?.ItemsSource;
+            if (logList is not null) logList.ItemsSource = null;
+            TrimFront(logLines, MaxLogLines);
+            TrimFront(visibleLog, MaxLogLines);
+            if (logList is not null) logList.ItemsSource = source;
+        }
         if (followLog && visibleLog.Count > 0) logList?.ScrollIntoView(visibleLog[^1]);
         WriteLogFile(fileLines);
     }
