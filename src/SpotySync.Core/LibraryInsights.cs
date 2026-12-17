@@ -1,6 +1,6 @@
 namespace SpotySync;
 
-public enum InsightKind { Unplaylisted, NoLocalPlaylist, LikedMissingLocally, LikedNotInPlaylist, Duplicate }
+public enum InsightKind { Unplaylisted, NoLocalPlaylist, LikedMissingLocally, LikedNotInPlaylist, Duplicate, AllSongs, LowQuality }
 
 public sealed class InsightRow
 {
@@ -33,6 +33,8 @@ public sealed class LibraryReport
     public List<InsightRow> LikedNotInPlaylist { get; set; } = new();
     /// <summary>Local files that look like the same recording (same title, artist and length).</summary>
     public List<InsightRow> Duplicates { get; set; } = new();
+    /// <summary>Every song in the music folder.</summary>
+    public List<InsightRow> AllSongs { get; set; } = new();
 
     public List<InsightRow> Get(InsightKind kind) => kind switch
     {
@@ -40,7 +42,9 @@ public sealed class LibraryReport
         InsightKind.NoLocalPlaylist => NoLocalPlaylist,
         InsightKind.LikedMissingLocally => LikedMissingLocally,
         InsightKind.LikedNotInPlaylist => LikedNotInPlaylist,
-        _ => Duplicates
+        InsightKind.AllSongs => AllSongs,
+        InsightKind.Duplicate => Duplicates,
+        _ => new List<InsightRow>() // LowQuality comes from a quality check, not the snapshot
     };
 }
 
@@ -139,6 +143,7 @@ public static class LibraryInsights
             }
         }
 
+        report.AllSongs = Sort(library.Select(track => Row(track, InsightKind.AllSongs)).ToList());
         report.Unplaylisted = Sort(report.Unplaylisted);
         report.NoLocalPlaylist = Sort(report.NoLocalPlaylist);
         report.Duplicates = report.Duplicates.OrderBy(r => r.Artist, StringComparer.OrdinalIgnoreCase).ThenBy(r => r.Title, StringComparer.OrdinalIgnoreCase).ToList();

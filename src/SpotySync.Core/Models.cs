@@ -50,6 +50,8 @@ public sealed class LocalTrack
     public long Size { get; set; }
     public long ModifiedUtcTicks { get; set; }
     public string SpotifyId { get; set; } = "";
+    /// <summary>Which <see cref="LibraryScanner.CurrentScanVersion"/> read this file's metadata (0: older scan, MusicBee or file name).</summary>
+    public int ScanVersion { get; set; }
     public string DisplayName => $"{Artist} - {Title}".Trim(' ', '-');
 }
 
@@ -250,6 +252,30 @@ public sealed class QualityUpgradeResult
     public string Summary => Candidates == 0 && Error.Length == 0
         ? "Quality upgrade: every downloaded song is already Premium quality."
         : $"Quality upgrade: {Upgraded} of {Candidates} song(s) upgraded to Premium quality.";
+}
+
+/// <param name="SpotifyId">The Spotify link in the file's own tags (spotDL writes it), or empty: only linked songs can be re-downloaded.</param>
+public sealed record LowQualityTrack(LocalTrack Track, double Kbps, string SpotifyId)
+{
+    public bool CanUpgrade => SpotifyId.Length > 0;
+}
+
+/// <summary>Read-only audio quality report over every song in the music folder.</summary>
+public sealed class QualityCheckResult
+{
+    public string Folder { get; set; } = "";
+    /// <summary>Audio files in the music folder.</summary>
+    public int Total { get; set; }
+    /// <summary>Of those, files with a Spotify link in their tags (spotDL downloads), so they can be fetched again.</summary>
+    public int Linked { get; set; }
+    /// <summary>Files whose bitrate was measured exactly (the rest are clearly above Premium quality by size).</summary>
+    public int Measured { get; set; }
+    public List<LowQualityTrack> Low { get; set; } = new();
+    public int Upgradable => Low.Count(item => item.CanUpgrade);
+    /// <summary>True when YouTube offers the ~256 kbps streams to the signed-in browser; false when not; null when not checked or unknown.</summary>
+    public bool? PremiumAvailable { get; set; }
+    public string Error { get; set; } = "";
+    public double AverageLowKbps => Low.Count == 0 ? 0 : Low.Average(item => item.Kbps);
 }
 
 public sealed class MusicBeeImportResult

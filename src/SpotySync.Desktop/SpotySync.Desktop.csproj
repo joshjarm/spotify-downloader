@@ -6,7 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>SpotySync</AssemblyName>
     <RootNamespace>SpotySyncDesktop</RootNamespace>
-    <Version>1.6.0</Version>
+    <Version>1.6.1</Version>
     <BuiltInComInteropSupport>false</BuiltInComInteropSupport>
     <InvariantGlobalization>false</InvariantGlobalization>
   </PropertyGroup>

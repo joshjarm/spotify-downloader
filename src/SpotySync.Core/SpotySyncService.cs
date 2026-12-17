@@ -684,14 +684,75 @@ public sealed class SpotySyncService : IDisposable
         }
     }
 
+    /// <summary>Audio at or above this bitrate counts as Premium quality (YouTube Premium streams are ~256 kbps, standard ~128).</summary>
+    public const double PremiumKbps = 200;
+
+    /// <summary>The Spotify link in a file's own tags (spotDL's WOAS/comment), never a fuzzy metadata match: an upgrade replaces the file.</summary>
+    private static string OwnSpotifyId(LocalTrack track) => SpotifyIdExtractor.FromText(track.Comment, track.Path);
+
+    /// <summary>Measures every song in the library and lists the ones below Premium quality.</summary>
+    private async Task<(List<LowQualityTrack> Low, int Measured)> FindLowQualityAsync(IReadOnlyList<LocalTrack> library, CancellationToken cancellationToken)
+    {
+        var ffprobe = downloader.FfprobePath;
+        var files = library.Where(track => File.Exists(track.Path)).ToList();
+        // File size includes cover art, so it over-estimates the audio bitrate: a cheap first filter. Unknown length: measure.
+        var suspects = files.Where(track => track.DurationMs <= 0 || track.Size * 8.0 / (track.DurationMs / 1000.0) / 1000 < PremiumKbps + 60).ToList();
+        log($"Quality check: {files.Count:N0} song(s); measuring the {suspects.Count:N0} that may be below Premium quality…");
+        var low = new System.Collections.Concurrent.ConcurrentBag<LowQualityTrack>();
+        var done = 0;
+        await Parallel.ForEachAsync(suspects, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = cancellationToken }, async (track, token) =>
+        {
+            var kbps = await Downloader.AudioKbpsAsync(ffprobe, track.Path, token);
+            if (kbps > 0 && kbps < PremiumKbps) low.Add(new LowQualityTrack(track, kbps, OwnSpotifyId(track)));
+            var count = Interlocked.Increment(ref done);
+            if (count % 250 == 0) log($"Quality check: measured {count:N0} of {suspects.Count:N0}…");
+        });
+        return (low.OrderBy(item => item.Track.Artist, StringComparer.OrdinalIgnoreCase).ThenBy(item => item.Track.Title, StringComparer.OrdinalIgnoreCase).ToList(), suspects.Count);
+    }
+
+    /// <summary>
+    /// Read-only: reports which songs in the music folder are below Premium quality (~128 kbps instead of ~256)
+    /// and whether YouTube is offering the better streams to the signed-in browser right now.
+    /// </summary>
+    public async Task<QualityCheckResult> CheckQualityAsync(CancellationToken cancellationToken = default)
+    {
+        var result = new QualityCheckResult { Folder = settings.ResolvePath(settings.MusicFolder) };
+        try
+        {
+            var library = await scanner.ScanAsync(false, cancellationToken);
+            var (low, measured) = await FindLowQualityAsync(library, cancellationToken);
+            result.Low = low;
+            result.Total = library.Count;
+            result.Linked = library.Count(track => OwnSpotifyId(track).Length > 0);
+            result.Measured = measured;
+            log(result.Total == 0 ? $"Quality check: no audio files in {result.Folder}." :
+                low.Count == 0 ? $"Quality check: all {result.Total:N0} song(s) are Premium quality." :
+                $"Quality check: {low.Count:N0} of {result.Total:N0} song(s) are below ~{PremiumKbps:0} kbps (average {result.AverageLowKbps:0} kbps); " +
+                $"{result.Upgradable:N0} of them have a Spotify link and can be re-downloaded.");
+            if (result.Upgradable > 0)
+            {
+                log("Quality check: asking YouTube whether higher-quality audio is available to your signed-in browser…");
+                result.PremiumAvailable = await downloader.CheckPremiumAvailableAsync(cancellationToken);
+            }
+            return result;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            result.Error = ex.Message;
+            log("Quality check failed: " + ex.Message);
+            return result;
+        }
+    }
+
     /// <summary>
     /// Re-downloads songs that SpotySync saved below Premium quality. Each file carries its Spotify
     /// link (spotDL's WOAS tag), so the exact song is fetched again; the new copy replaces the old
     /// file at the same path (MusicBee playlists keep working) only when it is better.
     /// </summary>
-    public async Task<QualityUpgradeResult> UpgradeLowQualityAsync(CancellationToken cancellationToken = default)
+    /// <param name="known">Songs from an earlier <see cref="CheckQualityAsync"/>, so they aren't measured again.</param>
+    public async Task<QualityUpgradeResult> UpgradeLowQualityAsync(CancellationToken cancellationToken = default, IReadOnlyList<LowQualityTrack>? known = null)
     {
-        const double PremiumKbps = 200;
         var result = new QualityUpgradeResult();
         try
         {
@@ -704,23 +765,15 @@ public sealed class SpotySyncService : IDisposable
 
             var ffprobe = downloader.FfprobePath;
             var library = await scanner.ScanAsync(false, cancellationToken);
-            // File size includes cover art, so it over-estimates the audio bitrate: a cheap first filter.
-            var suspects = library.Where(track => track.SpotifyId.Length > 0 && track.DurationMs > 0 && File.Exists(track.Path) &&
-                    track.Size * 8.0 / (track.DurationMs / 1000.0) / 1000 < PremiumKbps + 60)
-                .GroupBy(track => track.SpotifyId, StringComparer.OrdinalIgnoreCase).Select(group => group.First()).ToList();
-            log($"Quality upgrade: measuring {suspects.Count} possible low-quality song(s)…");
-            var candidates = new List<(LocalTrack Track, double Kbps)>();
-            foreach (var track in suspects)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var kbps = await Downloader.AudioKbpsAsync(ffprobe, track.Path, cancellationToken);
-                if (kbps > 0 && kbps < PremiumKbps) candidates.Add((track, kbps));
-            }
+            // one copy per Spotify link: the re-download brings back one file per link
+            var candidates = (known?.Where(item => File.Exists(item.Track.Path)).ToList() ?? (await FindLowQualityAsync(library, cancellationToken)).Low)
+                .Where(item => item.CanUpgrade).GroupBy(item => item.SpotifyId, StringComparer.OrdinalIgnoreCase).Select(group => group.First())
+                .Select(item => (item.Track, item.Kbps, item.SpotifyId)).ToList();
             result.Candidates = candidates.Count;
             if (candidates.Count == 0)
             {
                 result.Success = true;
-                log("Quality upgrade: every downloaded song is already Premium quality.");
+                log("Quality upgrade: no low-quality song with a Spotify link to re-download.");
                 return result;
             }
             var batches = candidates.Chunk(DownloadBatchSize).ToList();
@@ -733,7 +786,7 @@ public sealed class SpotySyncService : IDisposable
                 log($"Quality upgrade batch {i + 1} of {batches.Count} ({result.Upgraded} upgraded so far)…");
                 var batch = batches[i];
                 DownloadRunResult download;
-                try { download = await downloader.RunSpotifyReplaceAsync(batch.Select(item => "https://open.spotify.com/track/" + item.Track.SpotifyId).ToList(), cancellationToken); }
+                try { download = await downloader.RunSpotifyReplaceAsync(batch.Select(item => "https://open.spotify.com/track/" + item.SpotifyId).ToList(), cancellationToken); }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex)
                 {
@@ -745,9 +798,9 @@ public sealed class SpotySyncService : IDisposable
                 var changedTracks = changed.Count == 0 ? new List<LocalTrack>() :
                     (await scanner.ScanAsync(false, library, cancellationToken))
                         .Where(track => changed.Any(path => SyncPlanner.PathKey(path) == SyncPlanner.PathKey(track.Path))).ToList();
-                foreach (var (track, oldKbps) in batch)
+                foreach (var (track, oldKbps, spotifyId) in batch)
                 {
-                    var fresh = changedTracks.FirstOrDefault(item => item.SpotifyId.Equals(track.SpotifyId, StringComparison.OrdinalIgnoreCase));
+                    var fresh = changedTracks.FirstOrDefault(item => OwnSpotifyId(item).Equals(spotifyId, StringComparison.OrdinalIgnoreCase));
                     if (fresh is null) { result.Failed++; continue; }
                     var newKbps = await Downloader.AudioKbpsAsync(ffprobe, fresh.Path, cancellationToken);
                     var samePath = SyncPlanner.PathKey(fresh.Path) == SyncPlanner.PathKey(track.Path);

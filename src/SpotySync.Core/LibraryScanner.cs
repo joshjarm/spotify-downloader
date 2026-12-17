@@ -5,6 +5,11 @@ namespace SpotySync;
 
 public sealed class LibraryScanner
 {
+    /// <summary>
+    /// Bumped when the metadata read from a file changes. 2: Ogg/Opus stream tags (title, album, spotDL's
+    /// Spotify link) are read; earlier scans only read container tags, which are empty for those files.
+    /// </summary>
+    public const int CurrentScanVersion = 2;
     private static readonly HashSet<string> Extensions = new(StringComparer.OrdinalIgnoreCase) { ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".wav", ".wma", ".aac", ".aiff", ".wv" };
     private readonly PortableSettings settings;
     private readonly Action<string> log;
@@ -50,7 +55,7 @@ public sealed class LibraryScanner
                 if (!info.Exists) { vanished++; continue; }
                 var size = info.Length;
                 var modifiedUtcTicks = info.LastWriteTimeUtc.Ticks;
-                if (byPath.TryGetValue(SyncPlanner.PathKey(files[i]), out var old) && old.Size == size && old.ModifiedUtcTicks == modifiedUtcTicks)
+                if (byPath.TryGetValue(SyncPlanner.PathKey(files[i]), out var old) && old.Size == size && old.ModifiedUtcTicks == modifiedUtcTicks && !NeedsReprobe(old))
                     results[i] = old;
                 else
                     missing.Add((i, files[i], size, modifiedUtcTicks));
@@ -143,6 +148,15 @@ public sealed class LibraryScanner
         return (added, removed);
     }
 
+    /// <summary>
+    /// An Ogg/Opus entry from a scan before <see cref="CurrentScanVersion"/> 2 has none of its tags (its title came
+    /// from the file name and its Spotify link was missed): inspect it again once. Entries with tags (a MusicBee
+    /// snapshot, say) are kept.
+    /// </summary>
+    private static bool NeedsReprobe(LocalTrack track) =>
+        track.ScanVersion < CurrentScanVersion && track.Album.Length == 0 && track.Comment.Length == 0 &&
+        Path.GetExtension(track.Path).ToLowerInvariant() is ".opus" or ".ogg";
+
     private static bool DriveAvailable(string path)
     {
         try { var root = Path.GetPathRoot(Path.GetFullPath(path)); return !string.IsNullOrEmpty(root) && Directory.Exists(root); }
@@ -215,21 +229,37 @@ public sealed class LibraryScanner
     private static async Task<LocalTrack> ProbeAsync(string ffprobe, string path, long size, long modifiedUtcTicks, CancellationToken cancellationToken)
     {
         var start = new ProcessStartInfo(ffprobe) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
-        foreach (var argument in new[] { "-v", "error", "-show_entries", "format=duration:format_tags", "-of", "json", path }) start.ArgumentList.Add(argument);
+        // Ogg/Opus keep their tags (Vorbis comments) on the audio stream, not the container: ask for both.
+        foreach (var argument in new[] { "-v", "error", "-select_streams", "a:0", "-show_entries", "format=duration:format_tags:stream_tags", "-of", "json", path })
+            start.ArgumentList.Add(argument);
         using var process = Process.Start(start);
         if (process is null) return FromFilename(path, size, modifiedUtcTicks);
         var output = await process.StandardOutput.ReadToEndAsync(cancellationToken);
         await process.WaitForExitAsync(cancellationToken);
         if (process.ExitCode != 0 || string.IsNullOrWhiteSpace(output)) return FromFilename(path, size, modifiedUtcTicks);
+        return ParseProbe(output, path, size, modifiedUtcTicks);
+    }
+
+    /// <summary>Builds a track from ffprobe's JSON (format tags, then the first audio stream's tags for anything missing).</summary>
+    public static LocalTrack ParseProbe(string json, string path, long size, long modifiedUtcTicks)
+    {
         try
         {
-            using var doc = JsonDocument.Parse(output);
+            using var doc = JsonDocument.Parse(json);
             var format = doc.RootElement.GetProperty("format");
             var tags = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            if (format.TryGetProperty("tags", out var tagElement))
-                foreach (var tag in tagElement.EnumerateObject()) tags[tag.Name] = tag.Value.ToString();
+            void Add(JsonElement owner)
+            {
+                if (!owner.TryGetProperty("tags", out var tagElement) || tagElement.ValueKind != JsonValueKind.Object) return;
+                foreach (var tag in tagElement.EnumerateObject())
+                    if (!tags.TryGetValue(tag.Name, out var existing) || existing.Length == 0) tags[tag.Name] = tag.Value.ToString();
+            }
+            Add(format);
+            if (doc.RootElement.TryGetProperty("streams", out var streams) && streams.ValueKind == JsonValueKind.Array)
+                foreach (var stream in streams.EnumerateArray()) { Add(stream); break; }
             var fallback = FromFilename(path, size, modifiedUtcTicks);
-            var comment = string.Join(" ", tags.Where(x => x.Key.Contains("comment", StringComparison.OrdinalIgnoreCase) || x.Key.Contains("url", StringComparison.OrdinalIgnoreCase) || x.Value.Contains("spotify", StringComparison.OrdinalIgnoreCase)).Select(x => x.Value));
+            var comment = string.Join(" ", tags.Where(x => x.Key.Contains("comment", StringComparison.OrdinalIgnoreCase) || x.Key.Contains("url", StringComparison.OrdinalIgnoreCase) ||
+                x.Key.Equals("woas", StringComparison.OrdinalIgnoreCase) || x.Value.Contains("spotify", StringComparison.OrdinalIgnoreCase)).Select(x => x.Value).Distinct());
             var durationText = format.TryGetProperty("duration", out var durationValue) ? durationValue.ToString() : "";
             var duration = double.TryParse(durationText, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var seconds)
                 ? (int)Math.Round(seconds * 1000) : 0;
@@ -237,7 +267,7 @@ public sealed class LibraryScanner
             {
                 Path = path, Title = Get(tags, "title", fallback.Title), Artist = Get(tags, "artist", fallback.Artist),
                 Album = Get(tags, "album", ""), Comment = comment, DurationMs = duration,
-                SpotifyId = SpotifyIdExtractor.FromText(comment, path), Size = size, ModifiedUtcTicks = modifiedUtcTicks
+                SpotifyId = SpotifyIdExtractor.FromText(comment, path), Size = size, ModifiedUtcTicks = modifiedUtcTicks, ScanVersion = CurrentScanVersion
             };
         }
         catch { return FromFilename(path, size, modifiedUtcTicks); }

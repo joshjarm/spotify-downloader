@@ -66,6 +66,8 @@ var tests = new (string Name, Action Run)[]
     ("MusicBee auto-organise can be limited to the Songs folder", TestMusicBeeOrganiseLimit),
     ("soundtrack repair only moves the soundtrack's own new files", TestSoundtrackRepairSafety),
     ("MusicBee metadata seeds disk scan", TestScannerSeed),
+    ("Opus tags and Spotify link are read from the audio stream", TestOpusStreamTags),
+    ("old Opus cache entries without tags are inspected again", TestStaleOpusCacheReprobe),
     ("library scan survives MusicBee rename", TestScannerRenameRace),
     ("MusicBee library root detection and merge", TestLibraryRootAndMerge),
     ("custom downloader output folder detection", TestDownloaderOutputFolder),
@@ -620,6 +622,52 @@ static void TestLibraryInsights()
     Assert(report.LikedNotInPlaylist.Select(r => r.SpotifyId).OrderBy(x => x).SequenceEqual(new[] { a.SpotifyId, c.SpotifyId }), "Likes in no playlist were wrong");
     Assert(report.Duplicates.Count == 2, "duplicate files were not grouped");
     Assert(report.Unplaylisted.All(r => !r.Path.Contains("Blockheads")), "ignored soundtrack folder was not skipped");
+    Assert(report.AllSongs.Count == 5 && report.Get(InsightKind.AllSongs).Count == 5, "All songs did not list every song in the library");
+    Assert(report.Get(InsightKind.LowQuality).Count == 0, "the snapshot report invented low-quality songs");
+}
+
+static void TestOpusStreamTags()
+{
+    // What ffprobe prints for a spotDL Opus file: every tag sits on the audio stream, none on the container.
+    const string json = """
+        {"streams":[{"tags":{"artist":"[yaku];Unknown Caller","title":"don't change","album":"don't change",
+          "comment":"https://www.youtube.com/watch?v=0mLjWlgSq8M","woas":"https://open.spotify.com/track/3wvk6e6YgvtXUBeAwZB8lF"}}],
+         "format":{"duration":"157.060500"}}
+        """;
+    var track = LibraryScanner.ParseProbe(json, "/m/[yaku], Unknown Caller - don't change.opus", 1, 2);
+    Assert(track.Title == "don't change" && track.Artist == "[yaku];Unknown Caller" && track.Album == "don't change", "Opus stream tags were not read");
+    Assert(track.SpotifyId == "3wvk6e6YgvtXUBeAwZB8lF", "spotDL's WOAS Spotify link on the audio stream was missed");
+    Assert(track.DurationMs == 157060 && track.ScanVersion == LibraryScanner.CurrentScanVersion, "duration or scan version was wrong");
+
+    // MP3: container tags win over the stream's.
+    const string mp3 = """{"streams":[{"tags":{"encoder":"LAME","title":"Stream"}}],"format":{"duration":"1","tags":{"title":"Container","artist":"A"}}}""";
+    Assert(LibraryScanner.ParseProbe(mp3, "/m/x.mp3", 1, 2).Title == "Container", "container tags were overridden by stream tags");
+}
+
+static void TestStaleOpusCacheReprobe()
+{
+    var directory = Path.Combine(Path.GetTempPath(), "spotysync-reprobe-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        var music = Path.Combine(directory, "Music");
+        Directory.CreateDirectory(music);
+        var stale = Path.Combine(music, "Fresh Artist - Fresh Title.opus");
+        var tagged = Path.Combine(music, "opaque.opus");
+        File.WriteAllBytes(stale, [1, 2, 3]);
+        File.WriteAllBytes(tagged, [1, 2, 3]);
+        var settings = PortableSettings.Load(directory);
+        settings.MusicFolder = music;
+        settings.FfprobePath = "missing-ffprobe";
+        LocalTrack Cached(string path, string title, string album) => new()
+        {
+            Path = path, Title = title, Album = album, Size = new FileInfo(path).Length, ModifiedUtcTicks = new FileInfo(path).LastWriteTimeUtc.Ticks
+        };
+        // an entry from a scan that only read container tags (no album, no comment) and one with real tags (MusicBee, say)
+        var scanned = new LibraryScanner(settings).ScanAsync(false, [Cached(stale, "Stale", ""), Cached(tagged, "Kept", "Album")]).GetAwaiter().GetResult();
+        Assert(scanned.Single(t => t.Path == stale).Title == "Fresh Title", "an old tagless Opus cache entry was reused instead of inspected again");
+        Assert(scanned.Single(t => t.Path == tagged).Title == "Kept", "a cache entry with tags was inspected again needlessly");
+    }
+    finally { if (Directory.Exists(directory)) Directory.Delete(directory, true); }
 }
 
 static void TestMusicBeeFilteredFolders()
