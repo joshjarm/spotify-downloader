@@ -2,6 +2,38 @@
 
 SpotySync is a portable Windows companion for keeping Spotify playlists, MusicBee static playlists, and M3U/M3U8 playlists aligned. It also backs up newly Liked Spotify tracks with the bundled spotDL downloader and can download pasted Spotify, YouTube, and other supported media links.
 
+[**Download the latest release**](../../releases/latest) · [Windows setup](#download-and-get-started) · [Linux setup](linux/README-LINUX.txt)
+
+![SpotySync dashboard on Windows with quick actions, download activity, sync preview, library tools and Soundtrack Saver](docs/screenshots/windows-dashboard.png)
+
+*The Windows dashboard with a custom layout. All screenshots use sample data.*
+
+<details>
+<summary>Windows screenshots · Sync preview and themes</summary>
+
+Review the songs headed to Spotify and the ones headed to your local playlist before applying changes.
+
+![Windows sync preview showing three additions to Spotify and two to the local Night Drive playlist](docs/screenshots/windows-sync.png)
+
+Pick a theme in **Settings → Appearance**. The gallery below shows Aurora selected.
+
+![SpotySync theme gallery on Windows with the teal and purple Aurora theme selected](docs/screenshots/windows-themes.png)
+
+</details>
+
+<details>
+<summary>Linux screenshots · Playlist sync and library</summary>
+
+Compare Spotify playlists with local M3U playlists and select a playlist to see the proposed changes.
+
+![Linux sync preview with the proposed track additions for Night Drive](docs/screenshots/linux-sync.png)
+
+Open **Library → Liked, not downloaded** to find missing tracks and download individual songs or the whole list.
+
+![Linux library showing seven Liked Songs missing from the music folder](docs/screenshots/linux-library.png)
+
+</details>
+
 The portable release keeps its configuration, OAuth token, caches, logs, sync baselines, and M3U backups beside `SpotySync.exe`. The app login uses Spotify Authorization Code with PKCE. The same compact setup screen also accepts the Spotify app secret needed only by the bundled custom downloader and stores it in that tool's private local configuration.
 
 ## Download and get started
