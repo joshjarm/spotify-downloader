@@ -4,9 +4,13 @@
 
 [**Download the latest release**](../../releases/latest) · [Windows setup](#download-and-get-started) · [Linux setup](linux/README-LINUX.txt)
 
-![MusicBee playing Nightcall from the five-track Night Drive playlist, with synced playlists in the left sidebar](docs/screenshots/musicbee-night-drive.png)
+**SpotySync on Windows** shows download activity and playlist changes side by side. In the sync preview, **Night Drive** has two tracks ready to add to MusicBee.
 
-*Inside MusicBee, the sample playlist **Night Drive** grew from three tracks to five. **Nightcall** and **Space Song** were already on disk, so adding them from the Spotify playlist required no new downloads.*
+![SpotySync dashboard on Windows with quick actions, download activity, sync preview, library tools and Soundtrack Saver](docs/screenshots/windows-dashboard.png)
+
+**MusicBee after sync** shows all five tracks in **Night Drive**. The two additions, **Nightcall** and **Space Song**, were already on disk, so no new downloads were needed.
+
+![MusicBee playing Nightcall from the five-track Night Drive playlist, with synced playlists in the left sidebar](docs/screenshots/musicbee-night-drive.png)
 
 <details>
 <summary>See the original MusicBee playlist and the two-way sync preview</summary>
@@ -24,13 +28,9 @@
 Syncing requires an internet connection. For missing files, SpotySync can back up recent Spotify Likes or download supported links. It also syncs M3U/M3U8 playlists, including on Linux.
 
 <details>
-<summary>Windows screenshots · Dashboard and themes</summary>
+<summary>Windows · Dashboard customization and themes</summary>
 
-The dashboard brings playlist sync, library tools and download activity together. You can move and resize each module.
-
-![SpotySync dashboard on Windows with quick actions, download activity, sync preview, library tools and Soundtrack Saver](docs/screenshots/windows-dashboard.png)
-
-Pick a theme in **Settings → Appearance**. The gallery below shows Aurora selected.
+You can move and resize each dashboard module and pick a theme in **Settings → Appearance**. The gallery below shows Aurora selected.
 
 ![SpotySync theme gallery on Windows with the teal and purple Aurora theme selected](docs/screenshots/windows-themes.png)
 
