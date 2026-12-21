@@ -1,19 +1,34 @@
 # SpotySync
 
-SpotySync is a portable Windows companion for keeping Spotify playlists, MusicBee static playlists, and M3U/M3U8 playlists aligned. It also backs up newly Liked Spotify tracks with the bundled spotDL downloader and can download pasted Spotify, YouTube, and other supported media links.
+**Sync your Spotify playlists with MusicBee and play them offline.** SpotySync matches Spotify tracks to files in your music library. Review the changes, then apply them directly to MusicBee’s playlists through the Windows plugin. Once the files are on your computer, you can play them in MusicBee without Spotify or an internet connection.
 
 [**Download the latest release**](../../releases/latest) · [Windows setup](#download-and-get-started) · [Linux setup](linux/README-LINUX.txt)
 
-![SpotySync dashboard on Windows with quick actions, download activity, sync preview, library tools and Soundtrack Saver](docs/screenshots/windows-dashboard.png)
+![MusicBee playing Nightcall from the five-track Night Drive playlist, with synced playlists in the left sidebar](docs/screenshots/musicbee-night-drive.png)
 
-*The Windows dashboard with a custom layout. All screenshots use sample data.*
+*Inside MusicBee, the sample playlist **Night Drive** grew from three tracks to five. **Nightcall** and **Space Song** were already on disk, so adding them from the Spotify playlist required no new downloads.*
 
 <details>
-<summary>Windows screenshots · Sync preview and themes</summary>
+<summary>See the original MusicBee playlist and the two-way sync preview</summary>
 
-Review the songs headed to Spotify and the ones headed to your local playlist before applying changes.
+**Before sync**, Night Drive has three songs in MusicBee.
 
-![Windows sync preview showing three additions to Spotify and two to the local Night Drive playlist](docs/screenshots/windows-sync.png)
+![MusicBee showing Sunset, Clearest Blue and Midnight City in Night Drive before the two additions](docs/screenshots/musicbee-before.png)
+
+**In SpotySync**, the two blue **Local +** rows add Nightcall and Space Song to MusicBee. The three green **Spotify +** rows propose adding Sunset, Clearest Blue and Midnight City to Spotify. You can review each track before applying the plan.
+
+![SpotySync preview showing the three additions to Spotify and two additions to MusicBee for Night Drive](docs/screenshots/windows-sync.png)
+
+</details>
+
+Syncing requires an internet connection. For missing files, SpotySync can back up recent Spotify Likes or download supported links. It also syncs M3U/M3U8 playlists, including on Linux.
+
+<details>
+<summary>Windows screenshots · Dashboard and themes</summary>
+
+The dashboard brings playlist sync, library tools and download activity together. You can move and resize each module.
+
+![SpotySync dashboard on Windows with quick actions, download activity, sync preview, library tools and Soundtrack Saver](docs/screenshots/windows-dashboard.png)
 
 Pick a theme in **Settings → Appearance**. The gallery below shows Aurora selected.
 
@@ -34,7 +49,7 @@ Open **Library → Liked, not downloaded** to find missing tracks and download i
 
 </details>
 
-The portable release keeps its configuration, OAuth token, caches, logs, sync baselines, and M3U backups beside `SpotySync.exe`. The app login uses Spotify Authorization Code with PKCE. The same compact setup screen also accepts the Spotify app secret needed only by the bundled custom downloader and stores it in that tool's private local configuration.
+*All screenshots use sample data. The MusicBee screenshots show a demo library with silent audio files.*
 
 ## Download and get started
 
@@ -42,7 +57,8 @@ The portable release keeps its configuration, OAuth token, caches, logs, sync ba
 2. Extract the whole zip to a normal folder (not Program Files) and run `SpotySync.exe`.
 3. **Sign in to Spotify:** the setup assistant opens on first launch. Sign in to the Spotify Developer Dashboard, and the assistant creates your Spotify app and connects. Each user needs their own Spotify app, which is free.
 4. **Optional, for YouTube Premium (~256 kbps) audio:** be signed in to YouTube in your default browser. Firefox works best. The first download sets up the Premium token helper automatically (once, about a minute, needs internet).
-5. If you use MusicBee, click **Install MusicBee plugin** in Settings and restart MusicBee.
+5. **Connect MusicBee on Windows.** Close MusicBee, click **Install MusicBee plugin** in SpotySync Settings, then restart MusicBee. Check that SpotySync shows **MusicBee: ready**.
+6. **Sync your playlists.** On the dashboard, click **Build sync preview**, review the proposed changes and click **Apply plan**. Open **Playlists** in MusicBee to play the local tracks.
 
 Without Premium, songs download at YouTube's standard ~128 kbps Opus. To use a browser other than your default, copy `Tools\browser_options.example.txt` to `Tools\browser_options.txt` and set that browser to `true`.
 
@@ -164,6 +180,8 @@ Available directions are `TwoWay`, `SpotifyToLocal`, and `LocalToSpotify`. Inclu
 **Full Likes refresh (days)** controls how often SpotySync rereads every page of Liked Songs. Between full refreshes it reads only the newest pages until it reaches a cached track, which avoids hammering Spotify for a library with thousands of Likes. **No-history fallback (days)** is used only when there are too few local audio timestamps for the rolling newest-file anchor and no durable successful-backup marker exists. Both settings remain active; **Force full refresh** bypasses the caches for the current operation only.
 
 ## Files and portability
+
+The portable release keeps its configuration, OAuth token, caches, logs, sync baselines, and M3U backups beside `SpotySync.exe`. The app login uses Spotify Authorization Code with PKCE. The same compact setup screen also accepts the Spotify app secret needed only by the bundled custom downloader and stores it in that tool's private local configuration.
 
 - `SpotySync.ini` — readable settings and Spotify Client ID.
 - `Data\spotify-token.json` — OAuth access/refresh token. Treat it like a password.
